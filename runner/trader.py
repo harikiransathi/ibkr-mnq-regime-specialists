@@ -161,7 +161,8 @@ class SpecialistSession:
         book = self.book_map.get(book_name)
         if book is None:
             return
-        k = self.bar_idx if bar_k is None else bar_k
+        # Live fills occur during the in-progress bar after `self.bar_idx`; FakeGateway passes explicit `bar_k`
+        k = (self.bar_idx + 1) if bar_k is None else bar_k
 
         if role in ("ent", "rent"):
             br = self.om.promote_filled_bracket(uid)
@@ -197,7 +198,7 @@ class SpecialistSession:
                 side_txt = "LONG" if tr.get("side", 0) > 0 else "SHORT"
                 self.notifier.send(
                     f"[MNQ Specialists] CLOSED {book_name} {side_txt} {tr.get('qty')} {reason}: "
-                    f"{tr.get('entry')} -> {fill_px:.2f} pnl {tr.get('pnl', 0):+.2f}"
+                    f"{tr.get('entry')} -> {fill_px:.2f} pnl {tr.get('pnl', 0):+.2f} | day {self.realized_pnl():+.2f}"
                 )
             self._check_daily_loss()
 
@@ -526,6 +527,16 @@ async def run_live_session(cfg_path: Path, mode: str) -> None:
             if hm_now >= 1558:
                 log.info("End of RTH session reached (15:58 ET) — flattening any open position")
                 sess.flatten_all(reason="session_end")
+                all_tr = [tr for b in sess.books for tr in b.trades]
+                wins = sum(1 for tr in all_tr if tr.get("pnl", 0) > 0)
+                losses = sum(1 for tr in all_tr if tr.get("pnl", 0) < 0)
+                day_pnl = sess.realized_pnl()
+                log.info("EOD SUMMARY (%s): trades=%d (%dW/%dL) net=%+.2f", today_str, len(all_tr), wins, losses, day_pnl)
+                if notifier:
+                    notifier.send(
+                        f"[MNQ Specialists] EOD {today_str} ({snap.label})\n"
+                        f"Trades: {len(all_tr)} ({wins}W / {losses}L) | Day Net: ${day_pnl:+.2f}"
+                    )
                 break
             if not ib.isConnected():
                 log.error("IB Gateway socket is down; retrying")
@@ -566,7 +577,17 @@ async def run_live_session(cfg_path: Path, mode: str) -> None:
 
 
 def main(argv: list[str] | None = None) -> None:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s [%(name)s] %(message)s")
+    log_dir = Path(__file__).resolve().parents[1] / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_file = log_dir / f"live_{datetime.now(NY).strftime('%Y-%m-%d')}.log"
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+        handlers=[
+            logging.StreamHandler(sys.stdout),
+            logging.FileHandler(log_file, encoding="utf-8"),
+        ],
+    )
     ap = argparse.ArgumentParser(description="Micro Nasdaq 4-Regime Specialists Runner")
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--dry-run", action="store_true", help="Log signals/orders without sending to IBKR")
