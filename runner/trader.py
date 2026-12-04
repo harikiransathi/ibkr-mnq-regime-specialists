@@ -32,7 +32,7 @@ from regime.vol_regime import RegimeSnapshot, fetch_today_regime
 from runner.notify import Notifier
 from runner.orders import OrderManager, parse_ref
 from strategies.books import SpecialistBook, Venue
-from strategies.indicators import ContinuousSuperTrend, floor_pivots
+from strategies.indicators import ContinuousSuperTrend, floor_pivots, floor_pivots_v2
 
 NY = ZoneInfo("America/New_York")
 log = logging.getLogger("trader")
@@ -328,6 +328,7 @@ async def run_live_session(cfg_path: Path, mode: str) -> None:
             raise RuntimeError("Could not determine prior completed RTH High/Low/Close from QQQ warmup bars.")
 
         levels = floor_pivots(*prev_hlc, extended=False)
+        v2_levels = floor_pivots_v2(*prev_hlc, extended=False)
         prev_close = prev_hlc[2]
 
         # Seed ContinuousSuperTrend strictly on completed prior-session bars (< today)
@@ -342,7 +343,7 @@ async def run_live_session(cfg_path: Path, mode: str) -> None:
             len(qqq_prior), st_state.direction, prev_close, len(levels),
         )
 
-        books = build_books_for_regime(cfg, today_str, snap.regime, levels, prev_close, st_state=st_state)
+        books = build_books_for_regime(cfg, today_str, snap.regime, levels, prev_close, st_state=st_state, v2_levels=v2_levels)
         log.info("Active specialists for %s: %s", snap.label, [b.name for b in books] or ["NONE"])
         if notifier:
             notifier.send(

@@ -17,13 +17,17 @@ from strategies.books import (
     Entry,
     FinalHourBook,
     FinalHourParams,
+    PivotReversalBook,
+    PivotReversalParams,
     STVWAPBook,
     STVWAPParams,
+    TrueRejectionBook,
+    TrueRejectionParams,
     Venue,
     VWAPBounceBook,
     VWAPBounceParams,
 )
-from strategies.indicators import ContinuousSuperTrend, floor_pivots
+from strategies.indicators import ContinuousSuperTrend, floor_pivots, floor_pivots_v2
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CFG_PATH = REPO_ROOT / "config" / "specialists.yaml"
@@ -40,7 +44,7 @@ def test_config_safe_defaults():
     assert cfg["specialists"]["medium_st_vwap"]["enabled"] is True
     assert cfg["specialists"]["cooling_pivot_reversal"]["enabled"] is True
     assert cfg["specialists"]["expanding_final_hour"]["enabled"] is True
-    assert cfg["specialists"]["expanding_true_rejection"]["enabled"] is False
+    assert cfg["specialists"]["expanding_true_rejection"]["enabled"] is True
 
 
 def test_regime_classifier_thresholds():
@@ -61,7 +65,10 @@ def test_regime_book_routing():
     assert [b.name for b in build_books_for_regime(cfg, "2026-10-15", "low", levels, 500.0)] == ["low_vwap_bounce"]
     assert [b.name for b in build_books_for_regime(cfg, "2026-10-15", "medium", levels, 500.0)] == ["medium_st_vwap"]
     assert [b.name for b in build_books_for_regime(cfg, "2026-10-15", "cooling_high", levels, 500.0)] == ["cooling_pivot_reversal"]
-    assert [b.name for b in build_books_for_regime(cfg, "2026-10-15", "expanding_high", levels, 500.0)] == ["expanding_final_hour"]
+    assert [b.name for b in build_books_for_regime(cfg, "2026-10-15", "expanding_high", levels, 500.0)] == [
+        "expanding_true_rejection",
+        "expanding_final_hour",
+    ]
 
 
 def test_continuous_supertrend_causal_and_continuous():
@@ -167,7 +174,7 @@ def test_stage2_blind_mnq_historical_parity():
     venue = Venue(tick=0.25, pv=2.0, fee_fixed=1.24)
 
     st_cont = ContinuousSuperTrend(10, 2.0)
-    st_trades, vw_trades, fh_trades = [], [], []
+    st_trades, vw_trades, cool_trades, exp_rej_trades, fh_trades = [], [], [], [], []
 
     for day, reg, sr, er, hlc in sessions:
         if reg == "2_Medium":
@@ -181,15 +188,27 @@ def test_stage2_blind_mnq_historical_parity():
             b_low = VWAPBounceBook(VWAPBounceParams(), venue, day)
             vw_trades.extend(replay_book(b_low, er, sr, enforce_limit_cap=False))
 
+        if reg == "3_CoolingHigh":
+            lvs = floor_pivots(*hlc, extended=False)
+            b_cool = PivotReversalBook(PivotReversalParams(), venue, day, levels=lvs, prev_close=hlc[2])
+            cool_trades.extend(replay_book(b_cool, er, sr, enforce_limit_cap=True))
+
         if reg == "4_ExpandingHigh":
+            lvs_v2 = floor_pivots_v2(*hlc, extended=False)
+            b_rej = TrueRejectionBook(TrueRejectionParams(), venue, day, levels=lvs_v2)
+            exp_rej_trades.extend(replay_book(b_rej, er, sr, enforce_limit_cap=True))
             b_fh = FinalHourBook(FinalHourParams(), venue, day, prev_close=hlc[2])
             fh_trades.extend(replay_book(b_fh, er, sr, enforce_limit_cap=False))
 
     st_net = round(sum(t["pnl"] for t in st_trades), 1)
     vw_net = round(sum(t["pnl"] for t in vw_trades), 1)
+    cool_net = round(sum(t["pnl"] for t in cool_trades), 1)
+    rej_net = round(sum(t["pnl"] for t in exp_rej_trades), 1)
     fh_net = round(sum(t["pnl"] for t in fh_trades), 1)
 
-    # Exact research-simulator benchmarks on the same blind sessions (verified bit-for-bit):
+    # Exact research-simulator benchmarks on the same blind sessions (ALL 5 books verified bit-for-bit):
     assert len(st_trades) == 282 and abs(st_net - 7771.3) < 0.5, f"STVWAP mismatch: N={len(st_trades)} Net={st_net}"
     assert len(vw_trades) == 82 and abs(vw_net - 1737.8) < 0.5, f"VWAPBounce mismatch: N={len(vw_trades)} Net={vw_net}"
+    assert len(cool_trades) == 73 and abs(cool_net - 5760.5) < 1.0, f"CoolingPivot mismatch: N={len(cool_trades)} Net={cool_net}"
+    assert len(exp_rej_trades) == 42 and abs(rej_net - 1893.4) < 0.5, f"ExpTrueRej mismatch: N={len(exp_rej_trades)} Net={rej_net}"
     assert len(fh_trades) == 44 and abs(fh_net - 4356.4) < 0.5, f"FinalHour mismatch: N={len(fh_trades)} Net={fh_net}"

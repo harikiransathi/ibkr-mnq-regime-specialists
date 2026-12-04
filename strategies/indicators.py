@@ -10,10 +10,22 @@ import math
 
 def floor_pivots(high: float, low: float, close: float, extended: bool = False) -> list[float]:
     pp = (high + low + close) / 3.0
-    r = high - low
-    lv = [pp - 2 * (high - pp), pp - r, 2 * pp - high, pp, 2 * pp - low, pp + r, pp + 2 * (pp - low)]
+    rng = high - low
+    s3 = low - 2.0 * (high - pp)
+    r3 = high + 2.0 * (pp - low)
+    lv = [s3, pp - rng, 2.0 * pp - high, pp, 2.0 * pp - low, pp + rng, r3]
     if extended:
-        lv += [low - 3 * (high - pp), high + 3 * (pp - low)]
+        lv += [s3 - rng, r3 + rng]
+    return sorted(lv)
+
+
+def floor_pivots_v2(high: float, low: float, close: float, extended: bool = False) -> list[float]:
+    """Inner-band floor pivots matching the True Failed-Breakout Rejection (V2) blind validation."""
+    pp = (high + low + close) / 3.0
+    rng = high - low
+    lv = [pp - 2.0 * (high - pp), pp - rng, 2.0 * pp - high, pp, 2.0 * pp - low, pp + rng, pp + 2.0 * (pp - low)]
+    if extended:
+        lv += [low - 3.0 * (high - pp), high + 3.0 * (pp - low)]
     return sorted(lv)
 
 

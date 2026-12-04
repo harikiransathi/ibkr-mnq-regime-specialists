@@ -91,9 +91,9 @@ specialists:
     take_profit_usd: 0.0  # 0 = hold to exit_by (or set 400.0 for capped TP)
     limit_offset_pts: 2.0
 
-  # 4B. Expanding High Volatility Wave-3 Optional: True Failed-Breakout Rejection (Disabled in Wave 1)
+  # 4B. Expanding High Volatility Morning: True Failed-Breakout Rejection (Blind-verified 137/137 plateau)
   expanding_true_rejection:
-    enabled: false
+    enabled: true
     regime: "expanding_high"
     priority: 1
     first_entry: 935

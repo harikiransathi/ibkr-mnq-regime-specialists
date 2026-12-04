@@ -379,49 +379,43 @@ class PivotReversalBook(SpecialistBook):
             if not prm.skip_with_gap_first_only or len(self.trades) == 0:
                 gap_pct = (s.o[0] / self.prev_close - 1.0) * 100.0
 
-        c_prev, o_cur, h_cur, l_cur, c_cur = s.c[k - 1], s.o[k], s.h[k], s.l[k], s.c[k]
-        side, hit_lv = 0, None
+        c_prev, h_cur, l_cur, c_cur = s.c[k - 1], s.h[k], s.l[k], s.c[k]
+        cands: list[tuple[int, float, float]] = []
         for lv in self.levels:
-            # Closed above lv on k-1, now trades/closes back below lv -> SHORT
-            if c_prev > lv and l_cur <= lv and c_cur < lv and c_cur <= o_cur:
-                side, hit_lv = -1, lv
-                break
-            # Closed below lv on k-1, now trades/closes back above lv -> LONG
-            if c_prev < lv and h_cur >= lv and c_cur > lv and c_cur >= o_cur:
-                side, hit_lv = 1, lv
-                break
-        if not side:
+            if c_cur < lv <= h_cur and c_prev > lv:
+                cands.append((-1, self.venue.round(x.l[k] - prm.buffer_pts), lv))
+            elif c_cur > lv >= l_cur and c_prev < lv:
+                cands.append((1, self.venue.round(x.h[k] + prm.buffer_pts), lv))
+        if not cands:
             return None
 
-        if orh is not None and side < 0 and c_cur > orh:
-            return None
-        if orl is not None and side > 0 and c_cur < orl:
-            return None
-        if prm.skip_with_gap_pct > 0:
-            if gap_pct >= prm.skip_with_gap_pct and side > 0:
+        if prm.skip_with_gap_pct > 0 and abs(gap_pct) >= prm.skip_with_gap_pct:
+            cands = [cd for cd in cands if cd[0] * gap_pct <= 0]
+            if not cands:
                 return None
-            if gap_pct <= -prm.skip_with_gap_pct and side < 0:
+        if orh is not None:
+            cands = [cd for cd in cands if not ((cd[0] < 0 and c_cur > orh) or (cd[0] > 0 and c_cur < orl))]
+            if not cands:
                 return None
 
         cap_pts = prm.stop_loss_usd / self.venue.pv
-        risk_pts = min(prm.stop_atr * x.atr_lab[k], cap_pts)
-        risk_pts = max(risk_pts, prm.min_ticks * self.venue.tick)
+        risk_pts = min(max(prm.stop_atr * x.atr_lab[k], prm.min_ticks * self.venue.tick), cap_pts)
 
-        trig = self.venue.round(x.h[k] + prm.buffer_pts if side > 0 else x.l[k] - prm.buffer_pts)
-        lmt = self.venue.round(trig + side * prm.limit_offset_pts)
-        sl0 = self.venue.round(trig - side * risk_pts)
-        tp0 = self.venue.round(trig + side * (prm.take_profit_usd / self.venue.pv)) if prm.take_profit_usd > 0 else None
-        self.entries = [Entry(
-            uid=f"{self.name}-{self.day}-{hm:04d}-{'L' if side > 0 else 'S'}",
-            side=side,
-            trigger=trig,
-            limit=lmt,
-            qty=self.qty,
-            first_bar=k + 1,
-            last_bar=k + 1,
-            stop0=sl0,
-            meta={"order_type": "STP_LMT", "sig_hm": hm, "level": hit_lv, "risk_pts": risk_pts, "tp_px": tp0},
-        )]
+        for idx_c, (side, trig, hit_lv) in enumerate(cands):
+            lmt = self.venue.round(trig + side * prm.limit_offset_pts)
+            sl0 = self.venue.round(trig - side * risk_pts)
+            tp0 = self.venue.round(trig + side * (prm.take_profit_usd / self.venue.pv)) if prm.take_profit_usd > 0 else None
+            self.entries.append(Entry(
+                uid=f"{self.name}-{self.day}-{hm:04d}-{idx_c}",
+                side=side,
+                trigger=trig,
+                limit=lmt,
+                qty=self.qty,
+                first_bar=k + 1,
+                last_bar=k + 1,
+                stop0=sl0,
+                meta={"order_type": "STP_LMT", "sig_hm": hm, "level": hit_lv, "risk_pts": risk_pts, "tp_px": tp0},
+            ))
         return None
 
 
@@ -524,7 +518,7 @@ class TrueRejectionBook(SpecialistBook):
         self.prm = prm
         self.levels = sorted(levels)
         self.losses = 0
-        self._breakouts: list[tuple[int, float, int]] = []  # (bar_k, level, breakout_side)
+        self._last_exit_bar = -1
 
     def on_entry_fill(self, k: int, e: Entry, px: float, qty: int) -> None:
         risk_pts = e.meta["risk_pts"]
@@ -534,6 +528,7 @@ class TrueRejectionBook(SpecialistBook):
         self.entries = []
 
     def on_exit(self, k: int, px: float, reason: str) -> dict:
+        self._last_exit_bar = k
         tr = super().on_exit(k, px, reason)
         if tr["pnl"] < 0:
             self.losses += 1
@@ -545,42 +540,43 @@ class TrueRejectionBook(SpecialistBook):
         if k >= len(s) or k >= len(x):
             return None
 
-        # Always track fresh breakouts even while busy so failure window stays causal
-        if k >= 1:
-            pc, cc = s.c[k - 1], s.c[k]
-            for lv in self.levels:
-                if pc <= lv < cc:
-                    self._breakouts.append((k, lv, 1))
-                elif pc >= lv > cc:
-                    self._breakouts.append((k, lv, -1))
-            self._breakouts = [b for b in self._breakouts if k - b[0] <= prm.max_fail_bars]
-
         hm = x.hhmm[k]
         if self.pos is not None:
             return "flatten" if hm >= prm.exit_by else None
-        if not self.allow_entries or k < 1 or len(self.trades) >= prm.max_trades or self.losses >= prm.max_losses:
+        if not self.allow_entries or k < 1 or k <= self._last_exit_bar or len(self.trades) >= prm.max_trades or self.losses >= prm.max_losses:
             return None
 
         ent_hm = hm_add(hm, 5)
-        if ent_hm < prm.first_entry or ent_hm > prm.last_entry:
+        if ent_hm < prm.first_entry or ent_hm > prm.last_entry or hm >= prm.exit_by:
             return None
 
-        rng_b = s.h[k] - s.l[k]
-        if prm.min_body_frac > 0 and (rng_b <= 0 or abs(s.c[k] - s.o[k]) / rng_b < prm.min_body_frac):
+        so, sh, sl_s, sc = s.o[k], s.h[k], s.l[k], s.c[k]
+        rng_b = sh - sl_s
+        if rng_b <= 0:
             return None
+        bull_body = (sc > so) and ((sc - so) / rng_b >= prm.min_body_frac) if prm.min_body_frac > 0 else True
+        bear_body = (sc < so) and ((so - sc) / rng_b >= prm.min_body_frac) if prm.min_body_frac > 0 else True
 
-        side, hit_lv = 0, None
-        cc = s.c[k]
-        for bk_k, lv, bside in reversed(self._breakouts):
-            if bk_k == k:
-                continue
-            if bside == 1 and cc < lv:
-                side, hit_lv = -1, lv
-                break
-            if bside == -1 and cc > lv:
-                side, hit_lv = 1, lv
-                break
-        if not side:
+        prev_sc = s.c[k - 1]
+        cands: list[tuple[int, float, float]] = []
+        for lv in self.levels:
+            if prev_sc > lv > sc and sh >= lv and bear_body:
+                found = False
+                for b in range(max(1, k - prm.max_fail_bars), k):
+                    if s.c[b - 1] < lv < s.c[b] and all(s.c[j] > lv for j in range(b, k)):
+                        found = True
+                        break
+                if found:
+                    cands.append((-1, self.venue.round(x.l[k] - prm.buffer_pts), lv))
+            elif prev_sc < lv < sc and sl_s <= lv and bull_body:
+                found = False
+                for b in range(max(1, k - prm.max_fail_bars), k):
+                    if s.c[b - 1] > lv > s.c[b] and all(s.c[j] < lv for j in range(b, k)):
+                        found = True
+                        break
+                if found:
+                    cands.append((1, self.venue.round(x.h[k] + prm.buffer_pts), lv))
+        if not cands:
             return None
 
         if prm.or_gate and hm >= 1000:
@@ -588,26 +584,29 @@ class TrueRejectionBook(SpecialistBook):
             if len(or_idx) >= 6:
                 orh = max(s.h[i] for i in or_idx)
                 orl = min(s.l[i] for i in or_idx)
-                if side < 0 and cc > orh:
-                    return None
-                if side > 0 and cc < orl:
+                cands = [cd for cd in cands if not ((cd[0] < 0 and sc > orh) or (cd[0] > 0 and sc < orl))]
+                if not cands:
                     return None
 
+        by_side: dict[int, tuple[int, float, float]] = {}
+        for cd in cands:
+            by_side.setdefault(cd[0], cd)
+
         cap_pts = prm.stop_loss_usd / self.venue.pv
-        risk_pts = max(min(prm.stop_atr * x.atr_e[k], cap_pts), prm.min_ticks * self.venue.tick)
-        trig = self.venue.round(x.h[k] + prm.buffer_pts if side > 0 else x.l[k] - prm.buffer_pts)
-        lmt = self.venue.round(trig + side * prm.limit_offset_pts)
-        sl0 = self.venue.round(trig - side * risk_pts)
-        tp0 = self.venue.round(trig + side * (prm.take_profit_usd / self.venue.pv)) if prm.take_profit_usd > 0 else None
-        self.entries = [Entry(
-            uid=f"{self.name}-{self.day}-{hm:04d}-{'L' if side > 0 else 'S'}",
-            side=side,
-            trigger=trig,
-            limit=lmt,
-            qty=self.qty,
-            first_bar=k + 1,
-            last_bar=k + 1,
-            stop0=sl0,
-            meta={"order_type": "STP_LMT", "sig_hm": hm, "level": hit_lv, "risk_pts": risk_pts, "tp_px": tp0},
-        )]
+        risk_pts = min(max(prm.stop_atr * x.atr_e[k], prm.min_ticks * self.venue.tick), cap_pts)
+        for side, trig, hit_lv in by_side.values():
+            lmt = self.venue.round(trig + side * prm.limit_offset_pts)
+            sl0 = self.venue.round(trig - side * risk_pts)
+            tp0 = self.venue.round(trig + side * (prm.take_profit_usd / self.venue.pv)) if prm.take_profit_usd > 0 else None
+            self.entries.append(Entry(
+                uid=f"{self.name}-{self.day}-{hm:04d}-{'L' if side > 0 else 'S'}",
+                side=side,
+                trigger=trig,
+                limit=lmt,
+                qty=self.qty,
+                first_bar=k + 1,
+                last_bar=k + 1,
+                stop0=sl0,
+                meta={"order_type": "STP_LMT", "sig_hm": hm, "level": hit_lv, "risk_pts": risk_pts, "tp_px": tp0},
+            ))
         return None

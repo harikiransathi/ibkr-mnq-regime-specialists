@@ -36,6 +36,7 @@ def build_books_for_regime(
     levels: list[float],
     prev_close: float,
     st_state: ContinuousSuperTrend | None = None,
+    v2_levels: list[float] | None = None,
 ) -> list[SpecialistBook]:
     """Instantiate ONLY the enabled specialist books assigned to `regime`, ordered by priority."""
     sym = cfg["symbol"]
@@ -127,7 +128,7 @@ def build_books_for_regime(
                 max_losses=int(sc.get("max_losses", 2)),
                 or_gate=bool(sc.get("or_gate", True)),
             )
-            out.append((prio, TrueRejectionBook(prm, venue, day, levels=levels, name=name, qty=qty)))
+            out.append((prio, TrueRejectionBook(prm, venue, day, levels=(v2_levels if v2_levels is not None else levels), name=name, qty=qty)))
 
     out.sort(key=lambda pair: pair[0])
     return [b for _, b in out]
