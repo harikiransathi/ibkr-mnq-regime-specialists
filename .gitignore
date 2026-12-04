@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+state/
+logs/
+config/secrets.yaml
+.env
+*.token
+*.log
+*.jsonl
+*.csv
+*.sqlite
+.DS_Store

@@ -1,0 +1,111 @@
+# Micro Nasdaq 4-Regime Specialists — Configuration
+# SAFE DEFAULT: allow_live is FALSE and account is empty. Never commit allow_live: true or account IDs.
+
+ib:
+  host: "127.0.0.1"
+  port: 4001              # 4001 live gateway, 4002 paper gateway
+  paper_port: 4002
+  client_id: 105          # dedicated client ID (101=ibkr-pivot-live, 99=swing-alerts)
+  account: ""             # pin locally only when running --live
+  allow_live: false       # NEVER commit true
+
+risk:
+  max_open_contracts: 1   # strict 1-contract margin cap across all active specialists
+  max_daily_orders: 30
+  daily_loss_limit_usd: 900.0
+  flatten_before_close_sec: 90
+
+symbol:
+  signal: "QQQ"
+  execution: "MNQ"
+  exchange: "CME"
+  currency: "USD"
+  tick: 0.25
+  point_value: 2.0
+  commission_round_trip: 1.24
+
+regime:
+  # Pre-open HAR volatility forecast thresholds (fitted 1999-2012, 2013-2023 quantiles, zero lookahead)
+  low_max_pct: 1.15
+  high_min_pct: 1.52
+  warmup_days: "6 D"      # historical 5m bars fetched on startup to seed continuous SuperTrend causally
+
+specialists:
+  # 1. Low Volatility (< 1.15%): Session VWAP Trend Pullback Bounce (Stage-2 Plateau Center)
+  low_vwap_bounce:
+    enabled: true
+    regime: "low"
+    priority: 1
+    first_entry: 1000
+    last_entry: 1130
+    exit_by: 1300
+    min_peak_move_pct: 0.25
+    stop_loss_usd: 150.0
+    take_profit_usd: 200.0
+    max_trades: 1
+    limit_offset_pts: 2.0
+
+  # 2. Medium Volatility (1.15% - 1.52%): Continuous SuperTrend(10, 2.0) + Session VWAP (Wave 1 Star!)
+  medium_st_vwap:
+    enabled: true
+    regime: "medium"
+    priority: 1
+    st_period: 10
+    st_multiplier: 2.0
+    first_entry: 945
+    last_entry: 1130
+    exit_by: 1300
+    stop_loss_usd: 275.0
+    take_profit_usd: 325.0
+    max_trades: 2
+    stop_limit_offset_pts: 2.0
+
+  # 3. Cooling High Volatility (>= 1.52%, r5 < r22): Nasdaq Pivot Reversal (Proven 42/42 Plateau)
+  cooling_pivot_reversal:
+    enabled: true
+    regime: "cooling_high"
+    priority: 1
+    first_entry: 935
+    last_entry: 1130
+    exit_by: 1300
+    buffer_pts: 2.0
+    limit_offset_pts: 2.0
+    stop_atr: 2.5
+    stop_loss_usd: 300.0
+    take_profit_usd: 200.0
+    max_trades: 4
+    max_losses: 2
+    skip_with_gap_pct: 0.30
+    skip_with_gap_first_only: true
+    or_gate: true
+
+  # 4A. Expanding High Volatility (>= 1.52%, r5 >= r22): Final-Hour Institutional Momentum
+  expanding_final_hour:
+    enabled: true
+    regime: "expanding_high"
+    priority: 2
+    signal_hm: 1455       # bar start whose close at 15:00 ET triggers entry
+    exit_by: 1550         # flatten at 15:55 ET bar close
+    min_ret_pct: 0.35
+    stop_loss_usd: 250.0
+    take_profit_usd: 0.0  # 0 = hold to exit_by (or set 400.0 for capped TP)
+    limit_offset_pts: 2.0
+
+  # 4B. Expanding High Volatility Wave-3 Optional: True Failed-Breakout Rejection (Disabled in Wave 1)
+  expanding_true_rejection:
+    enabled: false
+    regime: "expanding_high"
+    priority: 1
+    first_entry: 935
+    last_entry: 1015
+    exit_by: 1300
+    max_fail_bars: 3
+    min_body_frac: 0.40
+    buffer_pts: 2.0
+    limit_offset_pts: 2.0
+    stop_atr: 2.5
+    stop_loss_usd: 250.0
+    take_profit_usd: 275.0
+    max_trades: 4
+    max_losses: 2
+    or_gate: true
