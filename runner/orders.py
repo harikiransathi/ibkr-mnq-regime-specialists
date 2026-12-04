@@ -116,12 +116,12 @@ class OrderManager:
         sid = self.ib.client.getReqId()
         tid = self.ib.client.getReqId() if tp_px is not None else None
 
-        if otype == "LMT":
+        if otype in ("LMT", "RESTING_LMT"):
             parent = self._new_order(
                 act, e.qty, "LMT",
                 orderId=pid,
                 lmtPrice=self.venue.round(e.limit),
-                orderRef=make_ref(book, "ent", e.uid),
+                orderRef=make_ref(book, "ent" if otype == "LMT" else "rent", e.uid),
                 transmit=False,
             )
         else:

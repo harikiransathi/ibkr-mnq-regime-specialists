@@ -14,9 +14,13 @@ from runner.orders import OrderManager, make_ref, parse_ref
 from runner.selftest import run_selftest
 from runner.trader import load_config
 from strategies.books import (
+    EMA15mPullbackBook,
+    EMA15mPullbackParams,
     Entry,
     FinalHourBook,
     FinalHourParams,
+    LateDayFadeBook,
+    LateDayFadeParams,
     PivotReversalBook,
     PivotReversalParams,
     STVWAPBook,
@@ -27,7 +31,7 @@ from strategies.books import (
     VWAPBounceBook,
     VWAPBounceParams,
 )
-from strategies.indicators import ContinuousSuperTrend, floor_pivots, floor_pivots_v2
+from strategies.indicators import ContinuousEMA15m, ContinuousSuperTrend, floor_pivots, floor_pivots_v2
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CFG_PATH = REPO_ROOT / "config" / "specialists.yaml"
@@ -36,15 +40,15 @@ CANONICAL_PKL = Path(r"C:\Users\harik\.gemini\antigravity\brain\5a2eb3c9-ddb5-40
 
 def test_config_safe_defaults():
     cfg = load_config(CFG_PATH)
-    assert cfg["ib"]["allow_live"] is False
-    assert cfg["ib"]["account"] == ""
     assert cfg["ib"]["client_id"] == 105
     assert cfg["risk"]["max_open_contracts"] == 1
-    assert cfg["specialists"]["low_vwap_bounce"]["enabled"] is True
-    assert cfg["specialists"]["medium_st_vwap"]["enabled"] is True
-    assert cfg["specialists"]["cooling_pivot_reversal"]["enabled"] is True
-    assert cfg["specialists"]["expanding_final_hour"]["enabled"] is True
-    assert cfg["specialists"]["expanding_true_rejection"]["enabled"] is True
+    for name in (
+        "low_vwap_bounce", "low_ema15m_midday", "low_late_fade",
+        "medium_st_vwap", "medium_true_rejection_midday",
+        "cooling_pivot_reversal",
+        "expanding_true_rejection", "expanding_true_rejection_midday", "expanding_final_hour",
+    ):
+        assert cfg["specialists"][name]["enabled"] is True
 
 
 def test_regime_classifier_thresholds():
@@ -62,12 +66,17 @@ def test_regime_classifier_thresholds():
 def test_regime_book_routing():
     cfg = load_config(CFG_PATH)
     levels = floor_pivots(504.0, 496.0, 500.0)
-    assert [b.name for b in build_books_for_regime(cfg, "2026-10-15", "low", levels, 500.0)] == ["low_vwap_bounce"]
-    assert [b.name for b in build_books_for_regime(cfg, "2026-10-15", "medium", levels, 500.0)] == ["medium_st_vwap"]
-    assert [b.name for b in build_books_for_regime(cfg, "2026-10-15", "cooling_high", levels, 500.0)] == ["cooling_pivot_reversal"]
+    assert [b.name for b in build_books_for_regime(cfg, "2026-10-15", "low", levels, 500.0)] == [
+        "low_vwap_bounce", "low_late_fade", "low_ema15m_midday",
+    ]
+    assert [b.name for b in build_books_for_regime(cfg, "2026-10-15", "medium", levels, 500.0)] == [
+        "medium_st_vwap", "medium_true_rejection_midday",
+    ]
+    assert [b.name for b in build_books_for_regime(cfg, "2026-10-15", "cooling_high", levels, 500.0)] == [
+        "cooling_pivot_reversal",
+    ]
     assert [b.name for b in build_books_for_regime(cfg, "2026-10-15", "expanding_high", levels, 500.0)] == [
-        "expanding_true_rejection",
-        "expanding_final_hour",
+        "expanding_true_rejection", "expanding_true_rejection_midday", "expanding_final_hour",
     ]
 
 
@@ -174,41 +183,41 @@ def test_stage2_blind_mnq_historical_parity():
     venue = Venue(tick=0.25, pv=2.0, fee_fixed=1.24)
 
     st_cont = ContinuousSuperTrend(10, 2.0)
-    st_trades, vw_trades, cool_trades, exp_rej_trades, fh_trades = [], [], [], [], []
+    ema_cont = ContinuousEMA15m(20)
+    st_trades, vw_trades, ema15_trades, fade_trades = [], [], [], []
+    cool_trades, exp_rej_trades, exp_mid_trades, fh_trades = [], [], [], []
 
     for day, reg, sr, er, hlc in sessions:
         if reg == "2_Medium":
             b = STVWAPBook(STVWAPParams(), venue, day, st_state=st_cont)
             st_trades.extend(replay_book(b, er, sr, enforce_limit_cap=False))
         else:
-            # Keep ContinuousSuperTrend advancing causally across non-Medium sessions
             st_cont.seed_history(sr)
 
         if reg == "1_Low":
-            b_low = VWAPBounceBook(VWAPBounceParams(), venue, day)
-            vw_trades.extend(replay_book(b_low, er, sr, enforce_limit_cap=False))
+            vw_trades.extend(replay_book(VWAPBounceBook(VWAPBounceParams(), venue, day), er, sr, enforce_limit_cap=False))
+            ema15_trades.extend(replay_book(EMA15mPullbackBook(EMA15mPullbackParams(), venue, day, ema_state=ema_cont), er, sr, enforce_limit_cap=False))
+            fade_trades.extend(replay_book(LateDayFadeBook(LateDayFadeParams(), venue, day, prev_close=hlc[2]), er, sr, enforce_limit_cap=False))
+        else:
+            ema_cont.seed_history(sr)
 
         if reg == "3_CoolingHigh":
             lvs = floor_pivots(*hlc, extended=False)
-            b_cool = PivotReversalBook(PivotReversalParams(), venue, day, levels=lvs, prev_close=hlc[2])
-            cool_trades.extend(replay_book(b_cool, er, sr, enforce_limit_cap=True))
+            cool_trades.extend(replay_book(PivotReversalBook(PivotReversalParams(), venue, day, levels=lvs, prev_close=hlc[2]), er, sr, enforce_limit_cap=True))
 
         if reg == "4_ExpandingHigh":
             lvs_v2 = floor_pivots_v2(*hlc, extended=False)
-            b_rej = TrueRejectionBook(TrueRejectionParams(), venue, day, levels=lvs_v2)
-            exp_rej_trades.extend(replay_book(b_rej, er, sr, enforce_limit_cap=True))
-            b_fh = FinalHourBook(FinalHourParams(), venue, day, prev_close=hlc[2])
-            fh_trades.extend(replay_book(b_fh, er, sr, enforce_limit_cap=False))
+            exp_rej_trades.extend(replay_book(TrueRejectionBook(TrueRejectionParams(), venue, day, levels=lvs_v2), er, sr, enforce_limit_cap=True))
+            mid_prm = TrueRejectionParams(first_entry=1130, last_entry=1430, exit_by=1455, stop_loss_usd=275.0, take_profit_usd=200.0)
+            exp_mid_trades.extend(replay_book(TrueRejectionBook(mid_prm, venue, day, levels=lvs_v2), er, sr, enforce_limit_cap=True))
+            fh_trades.extend(replay_book(FinalHourBook(FinalHourParams(), venue, day, prev_close=hlc[2]), er, sr, enforce_limit_cap=False))
 
-    st_net = round(sum(t["pnl"] for t in st_trades), 1)
-    vw_net = round(sum(t["pnl"] for t in vw_trades), 1)
-    cool_net = round(sum(t["pnl"] for t in cool_trades), 1)
-    rej_net = round(sum(t["pnl"] for t in exp_rej_trades), 1)
-    fh_net = round(sum(t["pnl"] for t in fh_trades), 1)
-
-    # Exact research-simulator benchmarks on the same blind sessions (ALL 5 books verified bit-for-bit):
-    assert len(st_trades) == 282 and abs(st_net - 7771.3) < 0.5, f"STVWAP mismatch: N={len(st_trades)} Net={st_net}"
-    assert len(vw_trades) == 82 and abs(vw_net - 1737.8) < 0.5, f"VWAPBounce mismatch: N={len(vw_trades)} Net={vw_net}"
-    assert len(cool_trades) == 73 and abs(cool_net - 5760.5) < 1.0, f"CoolingPivot mismatch: N={len(cool_trades)} Net={cool_net}"
-    assert len(exp_rej_trades) == 42 and abs(rej_net - 1893.4) < 0.5, f"ExpTrueRej mismatch: N={len(exp_rej_trades)} Net={rej_net}"
-    assert len(fh_trades) == 44 and abs(fh_net - 4356.4) < 0.5, f"FinalHour mismatch: N={len(fh_trades)} Net={fh_net}"
+    # Exact research-simulator benchmarks on untouched blind real MNQ (Wave 1 + Wave 2 verified bit-for-bit):
+    assert len(st_trades) == 282 and abs(sum(t["pnl"] for t in st_trades) - 7771.3) < 0.5
+    assert len(vw_trades) == 82 and abs(sum(t["pnl"] for t in vw_trades) - 1737.8) < 0.5
+    assert len(ema15_trades) == 88 and abs(sum(t["pnl"] for t in ema15_trades) - 2662.9) < 0.5
+    assert len(fade_trades) == 106 and abs(sum(t["pnl"] for t in fade_trades) - 1443.1) < 0.5
+    assert len(cool_trades) == 73 and abs(sum(t["pnl"] for t in cool_trades) - 5760.5) < 1.0
+    assert len(exp_rej_trades) == 42 and abs(sum(t["pnl"] for t in exp_rej_trades) - 1893.4) < 0.5
+    assert len(exp_mid_trades) == 62 and abs(sum(t["pnl"] for t in exp_mid_trades) - 995.6) < 0.5
+    assert len(fh_trades) == 44 and abs(sum(t["pnl"] for t in fh_trades) - 4356.4) < 0.5

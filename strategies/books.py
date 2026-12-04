@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from .indicators import Bars, ContinuousSuperTrend, hm_add
+from .indicators import Bars, ContinuousEMA15m, ContinuousSuperTrend, hm_add
 
 
 @dataclass(frozen=True)
@@ -506,17 +506,30 @@ class TrueRejectionParams:
     take_profit_usd: float = 275.0
     max_trades: int = 4
     max_losses: int = 2
+    skip_with_gap_pct: float = 0.0
+    gap_mode: str = "none"          # "none" | "first_trade_only" | "until_loss" | "all_day"
     or_gate: bool = True
     min_ticks: int = 4
 
 
 class TrueRejectionBook(SpecialistBook):
-    """Wave-3 optional specialist: fresh pivot breakout fails back across within `max_fail_bars`."""
+    """True Failed-Breakout Rejection: fresh pivot breakout fails back across within `max_fail_bars`."""
 
-    def __init__(self, prm: TrueRejectionParams, venue: Venue, day: str, levels: list[float], name: str = "expanding_true_rejection", qty: int = 1) -> None:
-        super().__init__(venue, day, name=name, regime="expanding_high", qty=qty)
+    def __init__(
+        self,
+        prm: TrueRejectionParams,
+        venue: Venue,
+        day: str,
+        levels: list[float],
+        prev_close: float | None = None,
+        regime: str = "expanding_high",
+        name: str = "expanding_true_rejection",
+        qty: int = 1,
+    ) -> None:
+        super().__init__(venue, day, name=name, regime=regime, qty=qty)
         self.prm = prm
         self.levels = sorted(levels)
+        self.prev_close = prev_close
         self.losses = 0
         self._last_exit_bar = -1
 
@@ -579,6 +592,19 @@ class TrueRejectionBook(SpecialistBook):
         if not cands:
             return None
 
+        if prm.gap_mode != "none" and prm.skip_with_gap_pct > 0 and self.prev_close and self.prev_close > 0:
+            gap_pct = (s.o[0] / self.prev_close - 1.0) * 100.0
+            if abs(gap_pct) >= prm.skip_with_gap_pct:
+                apply_skip = (
+                    (prm.gap_mode == "all_day")
+                    or (prm.gap_mode == "first_trade_only" and len(self.trades) == 0)
+                    or (prm.gap_mode == "until_loss" and self.losses == 0)
+                )
+                if apply_skip:
+                    cands = [cd for cd in cands if cd[0] * gap_pct <= 0]
+                    if not cands:
+                        return None
+
         if prm.or_gate and hm >= 1000:
             or_idx = [i for i in range(k + 1) if s.hhmm[i] < 1000]
             if len(or_idx) >= 6:
@@ -609,4 +635,184 @@ class TrueRejectionBook(SpecialistBook):
                 stop0=sl0,
                 meta={"order_type": "STP_LMT", "sig_hm": hm, "level": hit_lv, "risk_pts": risk_pts, "tp_px": tp0},
             ))
+        return None
+
+
+# ================================================================================================
+# 5. Wave 2 — Low Volatility Midday: 15-Minute EMA20 Pullback Resting Limit
+# ================================================================================================
+
+@dataclass(frozen=True)
+class EMA15mPullbackParams:
+    ema_period: int = 20
+    first_entry: int = 1130
+    last_entry: int = 1430
+    exit_by: int = 1500             # CRITICAL: strictly exit by 15:00 ET (never hold to 15:45!)
+    stop_loss_usd: float = 300.0
+    take_profit_usd: float = 450.0
+    max_trades: int = 2
+
+
+class EMA15mPullbackBook(SpecialistBook):
+    """Low Volatility Midday specialist: resting limit pullback to continuous 15-minute EMA(20)."""
+
+    def __init__(
+        self,
+        prm: EMA15mPullbackParams,
+        venue: Venue,
+        day: str,
+        ema_state: ContinuousEMA15m | None = None,
+        name: str = "low_ema15m_midday",
+        qty: int = 1,
+    ) -> None:
+        super().__init__(venue, day, name=name, regime="low", qty=qty)
+        self.prm = prm
+        self.ema = ema_state if ema_state is not None else ContinuousEMA15m(prm.ema_period)
+        self.ema.reset_today()
+        self._bars_seen = 0
+        self._armed = 0
+        self._used_arm = False
+        self._last_exit_bar = -1
+
+    def _sync_ema(self, k: int) -> None:
+        while self._bars_seen <= k:
+            i = self._bars_seen
+            self.ema.update(self.sig.hhmm[i], self.sig.c[i], record_today=True)
+            if i >= 2 and self.ema.today_is_15m[i]:
+                cr = self.ema.today_cross[i]
+                if cr != 0:
+                    self._armed = cr
+                    self._used_arm = False
+                else:
+                    c15 = self.ema.today_c15[i]
+                    e15 = self.ema.today_ema[i]
+                    new_side = 1 if c15 > e15 else (-1 if c15 < e15 else 0)
+                    if new_side != self._armed:
+                        self._armed = new_side
+                        self._used_arm = False
+            self._bars_seen += 1
+
+    def on_entry_fill(self, k: int, e: Entry, px: float, qty: int) -> None:
+        self._used_arm = True
+        sl = self.venue.round(px - e.side * (self.prm.stop_loss_usd / self.venue.pv))
+        tp = self.venue.round(px + e.side * (self.prm.take_profit_usd / self.venue.pv)) if self.prm.take_profit_usd > 0 else None
+        self.pos = Position(e.side, qty, px, k, sl, tp=tp, best=px, meta={"sig_hm": e.meta.get("sig_hm", 0)})
+        self.entries = []
+
+    def on_exit(self, k: int, px: float, reason: str) -> dict:
+        self._last_exit_bar = k
+        return super().on_exit(k, px, reason)
+
+    def on_bar_close(self, k: int) -> str | None:
+        prm, s, x = self.prm, self.sig, self.exe
+        self.entries = []
+        if k >= len(s) or k >= len(x):
+            return None
+        self._sync_ema(k)
+
+        hm = x.hhmm[k]
+        if self.pos is not None:
+            return "flatten" if hm >= prm.exit_by else None
+        if not self.allow_entries or k < 2 or k <= self._last_exit_bar or len(self.trades) >= prm.max_trades:
+            return None
+
+        ent_hm = hm_add(hm, 5)
+        if ent_hm < prm.first_entry or ent_hm > prm.last_entry or self._armed == 0 or self._used_arm:
+            return None
+
+        e_lvl = self.ema.today_ema[k]
+        sc = s.c[k]
+        if not ((self._armed == 1 and sc > e_lvl) or (self._armed == -1 and sc < e_lvl)):
+            return None
+        if sc <= 0:
+            return None
+
+        rk = x.c[k] / sc
+        lim = self.venue.round(e_lvl * rk)
+        side = self._armed
+        sl0 = self.venue.round(lim - side * (prm.stop_loss_usd / self.venue.pv))
+        tp0 = self.venue.round(lim + side * (prm.take_profit_usd / self.venue.pv)) if prm.take_profit_usd > 0 else None
+        self.entries = [Entry(
+            uid=f"{self.name}-{self.day}-{hm:04d}-{'L' if side > 0 else 'S'}",
+            side=side,
+            trigger=lim,
+            limit=lim,
+            qty=self.qty,
+            first_bar=k + 1,
+            last_bar=k + 1,
+            stop0=sl0,
+            meta={"order_type": "RESTING_LMT", "sig_hm": hm, "tp_px": tp0},
+        )]
+        return None
+
+
+# ================================================================================================
+# 6. Wave 2 — Low Volatility Final Hour: Late-Day Mean-Reversion Fade
+# ================================================================================================
+
+@dataclass(frozen=True)
+class LateDayFadeParams:
+    signal_hm: int = 1355           # bar close at 14:00 ET triggers fade
+    exit_by: int = 1555
+    min_ret_pct: float = 0.25
+    stop_loss_usd: float = 175.0
+    take_profit_usd: float = 125.0
+    limit_offset_pts: float = 2.0
+
+
+class LateDayFadeBook(SpecialistBook):
+    """Low Volatility Final-Hour specialist: fade day return >= 0.25% from 14:00 ET to 15:55 ET."""
+
+    def __init__(
+        self,
+        prm: LateDayFadeParams,
+        venue: Venue,
+        day: str,
+        prev_close: float,
+        name: str = "low_late_fade",
+        qty: int = 1,
+    ) -> None:
+        super().__init__(venue, day, name=name, regime="low", qty=qty)
+        self.prm = prm
+        self.prev_close = float(prev_close)
+        self._fired = False
+
+    def on_entry_fill(self, k: int, e: Entry, px: float, qty: int) -> None:
+        sl = self.venue.round(px - e.side * (self.prm.stop_loss_usd / self.venue.pv))
+        tp = self.venue.round(px + e.side * (self.prm.take_profit_usd / self.venue.pv)) if self.prm.take_profit_usd > 0 else None
+        self.pos = Position(e.side, qty, px, k, sl, tp=tp, best=px, meta={"sig_hm": e.meta.get("sig_hm", 0)})
+        self.entries = []
+
+    def on_bar_close(self, k: int) -> str | None:
+        prm, s, x = self.prm, self.sig, self.exe
+        self.entries = []
+        if k >= len(s) or k >= len(x):
+            return None
+        hm = x.hhmm[k]
+        if self.pos is not None:
+            return "flatten" if hm >= prm.exit_by else None
+        if self._fired or not self.allow_entries or hm != prm.signal_hm or self.prev_close <= 0:
+            return None
+
+        day_ret = (s.c[k] / self.prev_close - 1.0) * 100.0
+        if abs(day_ret) < prm.min_ret_pct:
+            return None
+
+        self._fired = True
+        side = -1 if day_ret > 0 else 1  # fade the day's drift
+        ref = x.c[k]
+        lmt = self.venue.round(ref + side * prm.limit_offset_pts)
+        sl0 = self.venue.round(ref - side * (prm.stop_loss_usd / self.venue.pv))
+        tp0 = self.venue.round(ref + side * (prm.take_profit_usd / self.venue.pv)) if prm.take_profit_usd > 0 else None
+        self.entries = [Entry(
+            uid=f"{self.name}-{self.day}-{hm:04d}",
+            side=side,
+            trigger=ref,
+            limit=lmt,
+            qty=self.qty,
+            first_bar=k + 1,
+            last_bar=k + 1,
+            stop0=sl0,
+            meta={"order_type": "LMT", "sig_hm": hm, "tp_px": tp0, "day_ret": round(day_ret, 3)},
+        )]
         return None

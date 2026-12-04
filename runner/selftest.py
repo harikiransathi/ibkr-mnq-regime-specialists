@@ -21,7 +21,7 @@ from runner.fakegw import FakeGateway, FakeOrder
 from runner.orders import OrderManager
 from runner.trader import SpecialistSession, load_config
 from strategies.books import Venue
-from strategies.indicators import ContinuousSuperTrend, floor_pivots
+from strategies.indicators import ContinuousEMA15m, ContinuousSuperTrend, floor_pivots, floor_pivots_v2
 
 
 def _synthetic_session(kind: str) -> tuple[list[tuple], list[tuple], tuple[float, float, float]]:
@@ -109,23 +109,28 @@ def run_selftest(cfg_path: Path | None = None) -> dict[str, dict]:
         day = "2026-10-15"
         sr, er, prev_hlc = _synthetic_session(reg)
         levels = floor_pivots(*prev_hlc, extended=False)
+        v2_levels = floor_pivots_v2(*prev_hlc, extended=False)
         prev_close = prev_hlc[2]
 
-        # Seed identical ContinuousSuperTrend warmup bars for both simulator and FakeGateway
+        # Seed identical ContinuousSuperTrend & ContinuousEMA15m warmup bars for both simulator and FakeGateway
         warmup_bars = [(930 + i * 5, 495.0 + i * 0.2, 495.4 + i * 0.2, 494.9 + i * 0.2, 495.3 + i * 0.2, 10000.0) for i in range(20)]
         st_sim = ContinuousSuperTrend(10, 2.0)
         st_sim.seed_history(warmup_bars)
         st_gw = ContinuousSuperTrend(10, 2.0)
         st_gw.seed_history(warmup_bars)
+        ema_sim = ContinuousEMA15m(20)
+        ema_sim.seed_history(warmup_bars)
+        ema_gw = ContinuousEMA15m(20)
+        ema_gw.seed_history(warmup_bars)
 
         # 1. Run offline parity simulator
-        sim_books = build_books_for_regime(cfg, day, reg, levels, prev_close, st_state=st_sim)
+        sim_books = build_books_for_regime(cfg, day, reg, levels, prev_close, st_state=st_sim, v2_levels=v2_levels, ema15_state=ema_sim)
         sim_trades = replay_session(sim_books, er, sr, max_open_contracts=1, enforce_limit_cap=True)
 
         # 2. Run live Trader Session + OrderManager + FakeGateway
         gw = FakeGateway(venue=venue, enforce_limit_cap=True)
-        om = OrderManager(ib=gw, contract=object(), venue=venue, account="DU_TEST", dry_run=False, max_daily_orders=30)
-        gw_books = build_books_for_regime(cfg, day, reg, levels, prev_close, st_state=st_gw)
+        om = OrderManager(ib=gw, contract=object(), venue=venue, account="DU_TEST", dry_run=False, max_daily_orders=200)
+        gw_books = build_books_for_regime(cfg, day, reg, levels, prev_close, st_state=st_gw, v2_levels=v2_levels, ema15_state=ema_gw)
         snap = RegimeSnapshot(day, "2026-10-14", fc, r5, r22, vix, expanding=(r5 >= r22), regime=reg)
         sess = SpecialistSession(cfg, day, snap, om, gw_books, notifier=None, state_dir=None)
         gw.fill_callback = sess.on_fill

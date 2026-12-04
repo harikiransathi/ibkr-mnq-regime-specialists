@@ -32,7 +32,7 @@ from regime.vol_regime import RegimeSnapshot, fetch_today_regime
 from runner.notify import Notifier
 from runner.orders import OrderManager, parse_ref
 from strategies.books import SpecialistBook, Venue
-from strategies.indicators import ContinuousSuperTrend, floor_pivots, floor_pivots_v2
+from strategies.indicators import ContinuousEMA15m, ContinuousSuperTrend, floor_pivots, floor_pivots_v2
 
 NY = ZoneInfo("America/New_York")
 log = logging.getLogger("trader")
@@ -162,7 +162,7 @@ class SpecialistSession:
             return
         k = self.bar_idx if bar_k is None else bar_k
 
-        if role == "ent":
+        if role in ("ent", "rent"):
             br = self.om.promote_filled_bracket(uid)
             if br is None or br.entry is None:
                 return
@@ -331,19 +331,25 @@ async def run_live_session(cfg_path: Path, mode: str) -> None:
         v2_levels = floor_pivots_v2(*prev_hlc, extended=False)
         prev_close = prev_hlc[2]
 
-        # Seed ContinuousSuperTrend strictly on completed prior-session bars (< today)
+        # Seed ContinuousSuperTrend & ContinuousEMA15m strictly on completed prior-session bars (< today)
         st_cfg = cfg.get("specialists", {}).get("medium_st_vwap", {})
         st_state = ContinuousSuperTrend(
             period=int(st_cfg.get("st_period", 10)),
             multiplier=float(st_cfg.get("st_multiplier", 2.0)),
         )
         st_state.seed_history(qqq_prior)
+        ema_cfg = cfg.get("specialists", {}).get("low_ema15m_midday", {})
+        ema15_state = ContinuousEMA15m(period=int(ema_cfg.get("ema_period", 20)))
+        ema15_state.seed_history(qqq_prior)
         log.info(
-            "Warmup complete: seeded ContinuousSuperTrend on %d prior 5m bars (dir=%+d) | prev_close=%.2f | %d pivots",
-            len(qqq_prior), st_state.direction, prev_close, len(levels),
+            "Warmup complete: seeded ContinuousSuperTrend (dir=%+d) & ContinuousEMA15m (ema=%.2f) on %d prior 5m bars | prev_close=%.2f",
+            st_state.direction, ema15_state.ema_val or 0.0, len(qqq_prior), prev_close,
         )
 
-        books = build_books_for_regime(cfg, today_str, snap.regime, levels, prev_close, st_state=st_state, v2_levels=v2_levels)
+        books = build_books_for_regime(
+            cfg, today_str, snap.regime, levels, prev_close,
+            st_state=st_state, v2_levels=v2_levels, ema15_state=ema15_state,
+        )
         log.info("Active specialists for %s: %s", snap.label, [b.name for b in books] or ["NONE"])
         if notifier:
             notifier.send(

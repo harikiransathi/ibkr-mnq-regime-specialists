@@ -105,7 +105,7 @@ class FakeGateway:
             tr for tr in self.trades.values()
             if tr.order.parentId == 0
             and tr.orderStatus.status == "Submitted"
-            and "|ent|" in tr.order.orderRef
+            and ("|ent|" in tr.order.orderRef or "|rent|" in tr.order.orderRef)
         ]
 
     def _active_children(self, role: str) -> list[FakeTrade]:
@@ -135,11 +135,24 @@ class FakeGateway:
 
         # 1. Working parent entries
         same_bar_entry_px: dict[int, float] = {}
+        same_bar_resting: set[int] = set()
         for tr in list(self._active_parents()):
             ord_ = tr.order
             side = 1 if ord_.action == "BUY" else -1
             fpx = None
-            if ord_.orderType == "LMT":
+            is_resting = "|rent|" in ord_.orderRef
+            if ord_.orderType == "LMT" and is_resting:
+                if side > 0:
+                    if l > ord_.lmtPrice:
+                        continue
+                    raw = min(o, ord_.lmtPrice) + t
+                else:
+                    if h < ord_.lmtPrice:
+                        continue
+                    raw = max(o, ord_.lmtPrice) - t
+                fpx = self._clamp(raw, l, h)
+                same_bar_resting.add(ord_.orderId)
+            elif ord_.orderType == "LMT":
                 raw = o + side * t
                 if self.enforce_limit_cap:
                     if side > 0 and raw > ord_.lmtPrice:
@@ -190,9 +203,11 @@ class FakeGateway:
                 ex = self._clamp(max(ref, sl) + t, l, h)
                 self._emit_fill(tr, ex, bar_k)
 
-        # 3. Active Take Profit children SECOND
+        # 3. Active Take Profit children SECOND (disallowed on entry bar for passive resting limits)
         for tr in list(self._active_children("tp")):
             ord_ = tr.order
+            if ord_.parentId in same_bar_resting:
+                continue
             exit_side = 1 if ord_.action == "BUY" else -1
             pos_side = -exit_side
             tp = ord_.lmtPrice

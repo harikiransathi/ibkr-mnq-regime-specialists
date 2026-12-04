@@ -153,3 +153,69 @@ class ContinuousSuperTrend:
         """Warm up SuperTrend state strictly on completed prior-session bars (< today)."""
         for _, _o, h, l, c, _v in prior_bars:
             self.update(h, l, c, record_today=False)
+
+
+class ContinuousEMA15m:
+    """Causal continuous 15-minute EMA(period) built from 5-minute RTH bars (zero lookahead).
+
+    Seeded from prior completed trading sessions (< today) so midday entries have full multi-day
+    EMA20 state. Exact match to `run_mnq_blind_track3.precompute_split`.
+    """
+
+    def __init__(self, period: int = 20) -> None:
+        self.period = int(period)
+        self.alpha = 2.0 / (self.period + 1.0)
+        self.ema_val: float | None = None
+        self._prev_c15: float | None = None
+        self._prev_ema15: float | None = None
+        self._cur_bkt: int | None = None
+        self._b_close: float = 0.0
+        self.today_is_15m: list[bool] = []
+        self.today_ema: list[float] = []
+        self.today_c15: list[float] = []
+        self.today_cross: list[int] = []
+
+    def reset_today(self) -> None:
+        """Reset per-session bucket & record arrays while preserving continuous EMA state."""
+        self._cur_bkt = None
+        self._b_close = 0.0
+        self.today_is_15m = []
+        self.today_ema = []
+        self.today_c15 = []
+        self.today_cross = []
+
+    def update(self, hhmm: int, c: float, record_today: bool = False) -> None:
+        c = float(c)
+        mins = (int(hhmm) // 100 - 9) * 60 + (int(hhmm) % 100 - 30)
+        bkt = mins // 15
+        if self._cur_bkt != bkt:
+            self._cur_bkt = bkt
+        self._b_close = c
+
+        is_15 = (mins % 15 == 10)
+        cross = 0
+        if is_15:
+            self.ema_val = c if self.ema_val is None else (self.alpha * c + (1.0 - self.alpha) * self.ema_val)
+            if self._prev_c15 is not None and self._prev_ema15 is not None:
+                if self._prev_c15 <= self._prev_ema15 and c > self.ema_val:
+                    cross = 1
+                elif self._prev_c15 >= self._prev_ema15 and c < self.ema_val:
+                    cross = -1
+            self._prev_c15 = c
+            self._prev_ema15 = self.ema_val
+
+        if record_today:
+            self.today_is_15m.append(is_15)
+            self.today_ema.append(self.ema_val if self.ema_val is not None else c)
+            self.today_c15.append(self._prev_c15 if self._prev_c15 is not None else c)
+            self.today_cross.append(cross)
+
+    def seed_history(self, prior_bars: list[tuple[int, float, float, float, float, float]]) -> None:
+        """Warm up 15-minute EMA strictly on completed prior-session bars (< today)."""
+        prev_hm = -1
+        for hm, _o, _h, _l, c, _v in prior_bars:
+            if hm < prev_hm:
+                self._cur_bkt = None
+            prev_hm = hm
+            self.update(hm, c, record_today=False)
+        self.reset_today()

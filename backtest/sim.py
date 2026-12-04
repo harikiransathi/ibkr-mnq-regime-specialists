@@ -12,9 +12,13 @@ from __future__ import annotations
 from typing import Any
 
 from strategies.books import (
+    EMA15mPullbackBook,
+    EMA15mPullbackParams,
     Entry,
     FinalHourBook,
     FinalHourParams,
+    LateDayFadeBook,
+    LateDayFadeParams,
     PivotReversalBook,
     PivotReversalParams,
     SpecialistBook,
@@ -26,7 +30,7 @@ from strategies.books import (
     VWAPBounceBook,
     VWAPBounceParams,
 )
-from strategies.indicators import ContinuousSuperTrend
+from strategies.indicators import ContinuousEMA15m, ContinuousSuperTrend
 
 
 def build_books_for_regime(
@@ -37,6 +41,7 @@ def build_books_for_regime(
     prev_close: float,
     st_state: ContinuousSuperTrend | None = None,
     v2_levels: list[float] | None = None,
+    ema15_state: ContinuousEMA15m | None = None,
 ) -> list[SpecialistBook]:
     """Instantiate ONLY the enabled specialist books assigned to `regime`, ordered by priority."""
     sym = cfg["symbol"]
@@ -112,7 +117,7 @@ def build_books_for_regime(
             )
             out.append((prio, FinalHourBook(prm, venue, day, prev_close=prev_close, name=name, qty=qty)))
 
-        elif name == "expanding_true_rejection" or sc.get("kind") == "true_rejection":
+        elif name in ("expanding_true_rejection", "medium_true_rejection_midday", "expanding_true_rejection_midday") or sc.get("kind") == "true_rejection":
             prm = TrueRejectionParams(
                 first_entry=int(sc.get("first_entry", 935)),
                 last_entry=int(sc.get("last_entry", 1015)),
@@ -126,9 +131,40 @@ def build_books_for_regime(
                 take_profit_usd=float(sc.get("take_profit_usd", 275.0)),
                 max_trades=int(sc.get("max_trades", 4)),
                 max_losses=int(sc.get("max_losses", 2)),
+                skip_with_gap_pct=float(sc.get("skip_with_gap_pct", 0.0)),
+                gap_mode=str(sc.get("gap_mode", "none")),
                 or_gate=bool(sc.get("or_gate", True)),
             )
-            out.append((prio, TrueRejectionBook(prm, venue, day, levels=(v2_levels if v2_levels is not None else levels), name=name, qty=qty)))
+            out.append((prio, TrueRejectionBook(
+                prm, venue, day,
+                levels=(v2_levels if v2_levels is not None else levels),
+                prev_close=prev_close,
+                regime=str(sc.get("regime", regime)),
+                name=name, qty=qty,
+            )))
+
+        elif name == "low_ema15m_midday" or sc.get("kind") == "ema15m_pullback":
+            prm = EMA15mPullbackParams(
+                ema_period=int(sc.get("ema_period", 20)),
+                first_entry=int(sc.get("first_entry", 1130)),
+                last_entry=int(sc.get("last_entry", 1430)),
+                exit_by=int(sc.get("exit_by", 1500)),
+                stop_loss_usd=float(sc.get("stop_loss_usd", 300.0)),
+                take_profit_usd=float(sc.get("take_profit_usd", 450.0)),
+                max_trades=int(sc.get("max_trades", 2)),
+            )
+            out.append((prio, EMA15mPullbackBook(prm, venue, day, ema_state=ema15_state, name=name, qty=qty)))
+
+        elif name == "low_late_fade" or sc.get("kind") == "late_day_fade":
+            prm = LateDayFadeParams(
+                signal_hm=int(sc.get("signal_hm", 1355)),
+                exit_by=int(sc.get("exit_by", 1555)),
+                min_ret_pct=float(sc.get("min_ret_pct", 0.25)),
+                stop_loss_usd=float(sc.get("stop_loss_usd", 175.0)),
+                take_profit_usd=float(sc.get("take_profit_usd", 125.0)),
+                limit_offset_pts=float(sc.get("limit_offset_pts", 2.0)),
+            )
+            out.append((prio, LateDayFadeBook(prm, venue, day, prev_close=prev_close, name=name, qty=qty)))
 
     out.sort(key=lambda pair: pair[0])
     return [b for _, b in out]
@@ -149,6 +185,18 @@ def _try_fill_entry(
     """Bar-printable entry fill matching live IBKR LMT / STP_LMT behavior."""
     otype = e.meta.get("order_type", "STP_LMT")
     t = venue.tick
+
+    if otype == "RESTING_LMT":
+        # Passive resting limit: bar must print through `e.limit`
+        if e.side > 0:
+            if l > e.limit:
+                return None
+            raw = min(o, e.limit) + t
+        else:
+            if h < e.limit:
+                return None
+            raw = max(o, e.limit) - t
+        return _clamp(raw, l, h, venue)
 
     if otype == "LMT":
         # Marketable limit sent at prior bar close -> executes at bar open + 1 tick adverse slip
@@ -192,6 +240,7 @@ def _check_intrabar_exit(
     h: float,
     l: float,
     same_bar_fill: bool,
+    allow_same_bar_tp: bool = True,
 ) -> bool:
     """Worst-case intrabar exit: Stop Loss is ALWAYS evaluated BEFORE Take Profit."""
     p = book.pos
@@ -214,9 +263,9 @@ def _check_intrabar_exit(
             book.on_exit(k, ex, "stop")
             return True
 
-    # 2. Take Profit SECOND
+    # 2. Take Profit SECOND (disallowed on entry bar for passive resting limit fills)
     tp = book.tp_price()
-    if tp is not None:
+    if tp is not None and (not same_bar_fill or allow_same_bar_tp):
         if p.side > 0 and h >= tp:
             ref = p.entry if same_bar_fill else o
             ex = _clamp(max(ref, tp), l, h, v)
@@ -250,6 +299,7 @@ def replay_book(
         book.exe.append(ehm, eo, eh, el, ec, ev)
 
         same_bar_fill = False
+        allow_same_bar_tp = True
         if book.pos is None and book.entries:
             for e in list(book.entries):
                 if not (e.first_bar <= k <= e.last_bar):
@@ -258,10 +308,11 @@ def replay_book(
                 if fpx is not None:
                     book.on_entry_fill(k, e, fpx, e.qty)
                     same_bar_fill = True
+                    allow_same_bar_tp = (e.meta.get("order_type") != "RESTING_LMT")
                     break
 
         if book.pos is not None:
-            _check_intrabar_exit(book, k, eo, eh, el, same_bar_fill=same_bar_fill)
+            _check_intrabar_exit(book, k, eo, eh, el, same_bar_fill=same_bar_fill, allow_same_bar_tp=allow_same_bar_tp)
 
         action = book.on_bar_close(k)
         if action == "flatten" and book.pos is not None:
@@ -295,7 +346,7 @@ def replay_session(
             b.exe.append(ehm, eo, eh, el, ec, ev)
 
         open_qty = sum(b.pos.qty for b in books if b.pos is not None)
-        filled_this_bar: set[str] = set()
+        filled_this_bar: dict[str, bool] = {}  # book_name -> allow_same_bar_tp
 
         for b in books:
             if b.pos is None and b.entries and open_qty < max_open_contracts:
@@ -308,12 +359,16 @@ def replay_session(
                     if fpx is not None:
                         b.on_entry_fill(k, e, fpx, e.qty)
                         open_qty += e.qty
-                        filled_this_bar.add(b.name)
+                        filled_this_bar[b.name] = (e.meta.get("order_type") != "RESTING_LMT")
                         break
 
         for b in books:
             if b.pos is not None:
-                _check_intrabar_exit(b, k, eo, eh, el, same_bar_fill=(b.name in filled_this_bar))
+                _check_intrabar_exit(
+                    b, k, eo, eh, el,
+                    same_bar_fill=(b.name in filled_this_bar),
+                    allow_same_bar_tp=filled_this_bar.get(b.name, True),
+                )
 
         open_qty = sum(b.pos.qty for b in books if b.pos is not None)
         for b in books:
