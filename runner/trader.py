@@ -20,6 +20,7 @@ import asyncio
 import json
 import logging
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -177,6 +178,12 @@ class SpecialistSession:
                 self.om.cancel_all_entries()
             self._journal("entry_fill", book=book_name, side=br.side, px=fill_px, qty=qty, sl=book.stop_price(), tp=book.tp_price())
             log.info("ENTRY FILL %s side=%+d px=%.2f qty=%d sl=%s tp=%s", book_name, br.side, fill_px, qty, book.stop_price(), book.tp_price())
+            if self.notifier:
+                side_txt = "BUY" if br.side > 0 else "SELL"
+                self.notifier.send(
+                    f"[MNQ Specialists] FILL {book_name} {side_txt} {qty} @ {fill_px:.2f} "
+                    f"stop {book.stop_price()} target {book.tp_price()}"
+                )
 
         elif role in ("sl", "tp", "flat"):
             if book.pos is None:
@@ -186,6 +193,12 @@ class SpecialistSession:
             self.om.clear_position_children(book_name)
             self._journal("exit_fill", **tr)
             log.info("EXIT FILL %s reason=%s px=%.2f pnl=%+.2f", book_name, reason, fill_px, tr["pnl"])
+            if self.notifier:
+                side_txt = "LONG" if tr.get("side", 0) > 0 else "SHORT"
+                self.notifier.send(
+                    f"[MNQ Specialists] CLOSED {book_name} {side_txt} {tr.get('qty')} {reason}: "
+                    f"{tr.get('entry')} -> {fill_px:.2f} pnl {tr.get('pnl', 0):+.2f}"
+                )
             self._check_daily_loss()
 
     def check_tp_backstop(self, live_px: float) -> None:
@@ -254,6 +267,38 @@ class SpecialistSession:
                 self.om.flatten_book(b.name, b.pos.side, b.pos.qty, self.last_exe_close or b.pos.entry, reason=reason)
 
 
+async def _connect_with_retry(ib: Any, host: str, port: int, client_id: int, notifier: Notifier) -> bool:
+    """Gateway may be down at the open or may drop later. Retry every minute until 16:00 ET."""
+    tries = 0
+    last_alert = 0.0
+    while True:
+        try:
+            if not ib.isConnected():
+                await ib.connectAsync(host, port, clientId=client_id, timeout=20)
+            if tries:
+                notifier.send(f"[MNQ Specialists] OK: connected to IB Gateway port {port} after {tries} failed tries")
+            return True
+        except Exception as ex:  # noqa: BLE001
+            tries += 1
+            try:
+                ib.disconnect()
+            except Exception:  # noqa: BLE001
+                pass
+            now = datetime.now(NY)
+            if now.weekday() >= 5 or now.hour >= 16:
+                log.error("giving up on IB Gateway at the close after %d tries", tries)
+                notifier.send("[MNQ Specialists] CRITICAL: never connected to IB Gateway today; stopping at the close")
+                return False
+            log.error("cannot connect to IB Gateway on port %d (try %d): %s", port, tries, ex)
+            if tries == 1 or time.monotonic() - last_alert >= 600:
+                notifier.send(
+                    f"[MNQ Specialists] CRITICAL: cannot connect to IB Gateway on port {port} "
+                    f"({type(ex).__name__}). Retrying every minute."
+                )
+                last_alert = time.monotonic()
+            await asyncio.sleep(60)
+
+
 async def _resolve_front_mnq(ib: Any, sym_cfg: dict[str, Any]):
     try:
         from ib_async import Future
@@ -287,9 +332,11 @@ async def run_live_session(cfg_path: Path, mode: str) -> None:
     is_live = (mode == "live")
     if is_live:
         if not ib_cfg.get("allow_live", False):
-            raise SystemExit("REFUSING --live: ib.allow_live is false in config.")
+            log.critical("REFUSING --live: ib.allow_live is false in config.")
+            raise SystemExit(2)
         if not ib_cfg.get("account"):
-            raise SystemExit("REFUSING --live: ib.account must be pinned locally.")
+            log.critical("REFUSING --live: ib.account must be pinned locally.")
+            raise SystemExit(2)
 
     port = int(ib_cfg["port"] if is_live else ib_cfg.get("paper_port", 4002))
     client_id = int(ib_cfg.get("client_id", 105))
@@ -310,7 +357,8 @@ async def run_live_session(cfg_path: Path, mode: str) -> None:
 
     notifier = Notifier(enabled=not dry_run)
     ib = IB()
-    await ib.connectAsync(ib_cfg["host"], port, clientId=client_id, timeout=20)
+    if not await _connect_with_retry(ib, ib_cfg["host"], port, client_id, notifier):
+        return
     log.info("Connected to IBKR %s:%d clientId=%d mode=%s", ib_cfg["host"], port, client_id, mode)
 
     try:
@@ -443,9 +491,30 @@ async def run_live_session(cfg_path: Path, mode: str) -> None:
 
         await _subscribe_streams()
 
+        told_drop = False
+        told_external = False
+        account = str(ib_cfg.get("account") or "")
+
+        def _mnq_qty() -> int:
+            qty = 0
+            for pos in ib.positions():
+                if account and pos.account != account:
+                    continue
+                if getattr(pos.contract, "symbol", "") == sym_cfg["execution"]:
+                    qty += int(pos.position)
+            return qty
+
         def _on_error(reqId, errorCode, errorString, contract):
-            if errorCode in (1101, 1102):
+            nonlocal told_drop
+            if errorCode == 1100:
+                log.error("IBKR connectivity lost (1100): %s", errorString)
+                if not told_drop:
+                    notifier.send("[MNQ Specialists] CRITICAL: IB Gateway connection dropped. Retrying until it is back.")
+                    told_drop = True
+            elif errorCode in (1101, 1102):
                 log.warning("IBKR connectivity restored (code %d) — resubscribing bar feeds", errorCode)
+                notifier.send(f"[MNQ Specialists] OK: IB Gateway connection restored ({errorCode}).")
+                told_drop = False
                 asyncio.ensure_future(_subscribe_streams())
 
         ib.errorEvent += _on_error
@@ -458,6 +527,35 @@ async def run_live_session(cfg_path: Path, mode: str) -> None:
                 log.info("End of RTH session reached (15:58 ET) — flattening any open position")
                 sess.flatten_all(reason="session_end")
                 break
+            if not ib.isConnected():
+                log.error("IB Gateway socket is down; retrying")
+                told_drop = True
+                if not await _connect_with_retry(ib, ib_cfg["host"], port, client_id, notifier):
+                    break
+                told_drop = False
+                try:
+                    ib.errorEvent -= _on_error
+                except Exception:  # noqa: BLE001
+                    pass
+                ib.errorEvent += _on_error
+                await _subscribe_streams()
+                try:
+                    mnq_ticker = ib.reqMktData(mnq, "", False, False)
+                except Exception as ex:  # noqa: BLE001
+                    log.warning("market data resubscribe failed: %s", ex)
+                continue
+            if sess.open_contracts() == 0:
+                held = _mnq_qty()
+                if held != 0 and not told_external:
+                    notifier.send(
+                        f"[MNQ Specialists] CRITICAL: account already holds {held} {sym_cfg['execution']}. "
+                        "No new entry until that position is flat."
+                    )
+                    sess.halted = True
+                    told_external = True
+                elif held == 0 and told_external and sess.realized_pnl() > -abs(sess.daily_loss_limit):
+                    sess.halted = False
+                    told_external = False
             last_px = float(getattr(mnq_ticker, "last", 0.0) or getattr(mnq_ticker, "close", 0.0) or 0.0)
             if last_px > 0:
                 sess.check_tp_backstop(last_px)
