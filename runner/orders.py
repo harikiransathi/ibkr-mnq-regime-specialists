@@ -71,7 +71,10 @@ class OrderManager:
         self.tps: dict[str, object] = {}          # book -> working TP trade
 
     def _new_order(self, action: str, qty: int, order_type: str, **kwargs):
-        from ib_async import Order  # lazy import so unit tests can mock ib_async cleanly
+        try:
+            from ib_async import Order
+        except ImportError:
+            from ib_insync import Order
 
         o = Order(
             action=action,

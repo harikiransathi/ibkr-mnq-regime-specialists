@@ -255,7 +255,10 @@ class SpecialistSession:
 
 
 async def _resolve_front_mnq(ib: Any, sym_cfg: dict[str, Any]):
-    from ib_async import Future
+    try:
+        from ib_async import Future
+    except ImportError:
+        from ib_insync import Future
 
     fut = Future(symbol=sym_cfg["execution"], exchange=sym_cfg["exchange"], currency=sym_cfg["currency"])
     details = await ib.reqContractDetailsAsync(fut)
@@ -270,7 +273,10 @@ async def _resolve_front_mnq(ib: Any, sym_cfg: dict[str, Any]):
 
 
 async def run_live_session(cfg_path: Path, mode: str) -> None:
-    from ib_async import IB, Stock
+    try:
+        from ib_async import IB, Stock
+    except ImportError:
+        from ib_insync import IB, Stock
 
     cfg = load_config(cfg_path)
     ib_cfg = cfg["ib"]
